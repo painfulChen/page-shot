@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""proto-diff — side-by-side dual-viewport comparison of prototype vs implementation.
+
+Usage:
+  proto-diff <prototype path|URL> <implementation path|URL> [--out DIR]
+
+Output (default /tmp/proto-diff-<HHMMSS>/):
+  proto-393.png / impl-393.png / side-393.png    mobile side-by-side (proto left, impl right)
+  proto-1440.png / impl-1440.png / side-1440.png desktop side-by-side
+  stdout: rough pixel-difference ratio per viewport
+          (<2% is usually visually close; always trust your eyes over the number)
+
+Built for AI coding agents: run it, read side-*.png section by section,
+fix layout/color/spacing/font/radius/shadow differences, run again —
+loop until nothing visible remains.
+"""
+import sys
+import time
+from pathlib import Path
+
+VIEWPORTS = [(393, 852), (1440, 900)]
+
+
+def to_url(s: str) -> str:
+    if s.startswith(("http://", "https://", "file://")):
+        return s
+    p = Path(s).expanduser().resolve()
+    if not p.exists():
+        sys.exit(f"file not found: {s}")
+    return p.as_uri()
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    out_dir = Path(f"/tmp/proto-diff-{time.strftime('%H%M%S')}")
+    if "--out" in argv:
+        i = argv.index("--out")
+        out_dir = Path(argv[i + 1])
+        argv = argv[:i] + argv[i + 2:]
+    args = argv
+    if len(args) != 2:
+        sys.exit(__doc__)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    proto_url, impl_url = to_url(args[0]), to_url(args[1])
+
+    from playwright.sync_api import sync_playwright
+    from PIL import Image, ImageChops
+
+    shots: dict[tuple[str, int], Path] = {}
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="chrome")  # system Chrome, no playwright install needed
+        for label, url in (("proto", proto_url), ("impl", impl_url)):
+            for w, h in VIEWPORTS:
+                page = browser.new_page(viewport={"width": w, "height": h})
+                # WebSocket/SSE pages never go idle; domcontentloaded + a short
+                # settle delay is a more reliable readiness signal here.
+                page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                page.wait_for_timeout(500)
+                f = out_dir / f"{label}-{w}.png"
+                page.screenshot(path=str(f), full_page=True)
+                page.close()
+                shots[(label, w)] = f
+        browser.close()
+
+    for w, _ in VIEWPORTS:
+        a = Image.open(shots[("proto", w)]).convert("RGB")
+        b = Image.open(shots[("impl", w)]).convert("RGB")
+        gap, divider = 24, 4
+        h = max(a.height, b.height)
+        side = Image.new("RGB", (a.width + b.width + gap * 2 + divider, h), "#e5e7eb")
+        side.paste(a, (0, 0))
+        side.paste(b, (a.width + gap * 2 + divider, 0))
+        side_f = out_dir / f"side-{w}.png"
+        side.save(side_f)
+        # Rough difference ratio over the common crop: a convergence signal
+        # only — layout shifts inflate it, so review the PNGs to judge.
+        cw, ch = min(a.width, b.width), min(a.height, b.height)
+        diff = ImageChops.difference(a.crop((0, 0, cw, ch)), b.crop((0, 0, cw, ch)))
+        stat = sum(x * i for i, x in enumerate(diff.convert("L").histogram())) / (cw * ch * 255)
+        note = " ⚠️ heights differ (missing block or overflow?)" if a.height != b.height else ""
+        print(f"[{w}px] diff ~{stat:.1%} · proto height {a.height} vs impl height {b.height}{note}")
+        print(f"        side-by-side: {side_f}")
+    print(f"\nall artifacts: {out_dir}/")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
